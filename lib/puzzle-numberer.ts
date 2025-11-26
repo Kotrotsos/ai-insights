@@ -1,8 +1,14 @@
 /**
  * Connect-the-Dots Puzzle Numbering Tool
  *
- * This utility parses SVG files containing dots (circles), stars (polygon endpoints),
+ * This utility parses SVG files containing dots (circles), stars (endpoints),
  * and line segments, then adds sequential numbers to create a connect-the-dots puzzle.
+ *
+ * Algorithm:
+ * 1. Extract all dots and stars from the SVG
+ * 2. Build paths using nearest-neighbor traversal from non-star to star endpoints
+ * 3. Number all dots sequentially along each path
+ * 4. Place numbers avoiding collisions with other elements
  */
 
 export interface Point {
@@ -14,8 +20,7 @@ export interface Dot extends Point {
   id: string;
   isStar: boolean;
   radius: number;
-  element: SVGElement | null;
-  connections: string[]; // IDs of connected dots
+  element: Element | null;
   number?: number;
   numberPosition?: Point;
   fontSize?: number;
@@ -25,7 +30,7 @@ export interface Line {
   id: string;
   start: Point;
   end: Point;
-  element: SVGElement | null;
+  element: Element | null;
 }
 
 export interface ParsedSVG {
@@ -43,11 +48,9 @@ export interface NumberPlacement {
   fontSize: number;
 }
 
-// Distance threshold to consider two points as the same
-const POINT_TOLERANCE = 5;
-const DEFAULT_FONT_SIZE = 14;
-const MIN_FONT_SIZE = 8;
-const NUMBER_PADDING = 4;
+const DEFAULT_FONT_SIZE = 12;
+const MIN_FONT_SIZE = 7;
+const NUMBER_PADDING = 3;
 
 /**
  * Calculate distance between two points
@@ -57,14 +60,245 @@ export function distance(p1: Point, p2: Point): number {
 }
 
 /**
- * Check if two points are approximately the same location
+ * Check if element has star-like visual characteristics
  */
-export function pointsMatch(p1: Point, p2: Point, tolerance = POINT_TOLERANCE): boolean {
-  return distance(p1, p2) <= tolerance;
+function isStarElement(element: Element): boolean {
+  const tagName = element.tagName.toLowerCase();
+
+  // Check for text elements containing star characters
+  if (tagName === 'text' || tagName === 'tspan') {
+    const content = element.textContent || '';
+    if (/[★☆✦✧⭐✡✴✳❋✺✹✸✷✶✵]/u.test(content)) {
+      return true;
+    }
+  }
+
+  // Check for use elements referencing stars
+  if (tagName === 'use') {
+    const href = element.getAttribute('href') || element.getAttribute('xlink:href') || '';
+    if (href.toLowerCase().includes('star')) {
+      return true;
+    }
+  }
+
+  // Check for polygon stars
+  if (tagName === 'polygon') {
+    const points = element.getAttribute('points') || '';
+    return isStarPolygon(points);
+  }
+
+  // Check for path stars
+  if (tagName === 'path') {
+    const d = element.getAttribute('d') || '';
+    return isStarPath(d);
+  }
+
+  // Check class or id for star indication
+  const className = element.getAttribute('class') || '';
+  const id = element.getAttribute('id') || '';
+  if (className.toLowerCase().includes('star') || id.toLowerCase().includes('star')) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
- * Parse SVG string and extract dots, stars, and lines
+ * Check if polygon points form a star shape
+ */
+function isStarPolygon(pointsStr: string): boolean {
+  const coords = pointsStr.trim().split(/[\s,]+/).filter(s => s).map(Number);
+  if (coords.length < 10) return false; // Need at least 5 points
+
+  const numPoints = coords.length / 2;
+  if (numPoints < 5) return false;
+
+  // Calculate center
+  let cx = 0, cy = 0;
+  for (let i = 0; i < coords.length - 1; i += 2) {
+    cx += coords[i];
+    cy += coords[i + 1];
+  }
+  cx /= numPoints;
+  cy /= numPoints;
+
+  // Check for alternating distances from center (star pattern)
+  const distances: number[] = [];
+  for (let i = 0; i < coords.length - 1; i += 2) {
+    distances.push(distance({ x: cx, y: cy }, { x: coords[i], y: coords[i + 1] }));
+  }
+
+  // Stars have alternating long/short distances
+  let alternates = 0;
+  for (let i = 1; i < distances.length; i++) {
+    if ((distances[i] > distances[i - 1] * 1.2) || (distances[i] < distances[i - 1] * 0.8)) {
+      alternates++;
+    }
+  }
+
+  return alternates >= numPoints * 0.6;
+}
+
+/**
+ * Check if a path is a star shape
+ */
+function isStarPath(d: string): boolean {
+  // Count line commands
+  const lineCommands = (d.match(/[Ll]/g) || []).length;
+  const isClosed = /[Zz]/.test(d);
+
+  // Stars typically have many line segments in a closed path
+  return lineCommands >= 8 && isClosed;
+}
+
+/**
+ * Get center point of an element
+ */
+function getElementCenter(element: Element): Point | null {
+  const tagName = element.tagName.toLowerCase();
+
+  if (tagName === 'circle') {
+    return {
+      x: parseFloat(element.getAttribute('cx') || '0'),
+      y: parseFloat(element.getAttribute('cy') || '0'),
+    };
+  }
+
+  if (tagName === 'ellipse') {
+    return {
+      x: parseFloat(element.getAttribute('cx') || '0'),
+      y: parseFloat(element.getAttribute('cy') || '0'),
+    };
+  }
+
+  if (tagName === 'rect') {
+    const x = parseFloat(element.getAttribute('x') || '0');
+    const y = parseFloat(element.getAttribute('y') || '0');
+    const width = parseFloat(element.getAttribute('width') || '0');
+    const height = parseFloat(element.getAttribute('height') || '0');
+    return { x: x + width / 2, y: y + height / 2 };
+  }
+
+  if (tagName === 'text' || tagName === 'tspan') {
+    const x = parseFloat(element.getAttribute('x') || '0');
+    const y = parseFloat(element.getAttribute('y') || '0');
+    return { x, y };
+  }
+
+  if (tagName === 'use') {
+    const x = parseFloat(element.getAttribute('x') || '0');
+    const y = parseFloat(element.getAttribute('y') || '0');
+    return { x, y };
+  }
+
+  if (tagName === 'polygon') {
+    const points = element.getAttribute('points') || '';
+    const coords = points.trim().split(/[\s,]+/).filter(s => s).map(Number);
+    if (coords.length < 2) return null;
+
+    let cx = 0, cy = 0, count = 0;
+    for (let i = 0; i < coords.length - 1; i += 2) {
+      cx += coords[i];
+      cy += coords[i + 1];
+      count++;
+    }
+    return { x: cx / count, y: cy / count };
+  }
+
+  if (tagName === 'path') {
+    const d = element.getAttribute('d') || '';
+    return getPathCenter(d);
+  }
+
+  return null;
+}
+
+/**
+ * Get center of a path from its d attribute
+ */
+function getPathCenter(d: string): Point | null {
+  const numbers = d.match(/-?\d+\.?\d*/g);
+  if (!numbers || numbers.length < 2) return null;
+
+  const coords = numbers.map(Number);
+  let sumX = 0, sumY = 0, count = 0;
+
+  // Simple approach: average all coordinate pairs
+  for (let i = 0; i < coords.length - 1; i += 2) {
+    if (!isNaN(coords[i]) && !isNaN(coords[i + 1])) {
+      sumX += coords[i];
+      sumY += coords[i + 1];
+      count++;
+    }
+  }
+
+  return count > 0 ? { x: sumX / count, y: sumY / count } : null;
+}
+
+/**
+ * Get element radius/size
+ */
+function getElementRadius(element: Element): number {
+  const tagName = element.tagName.toLowerCase();
+
+  if (tagName === 'circle') {
+    return parseFloat(element.getAttribute('r') || '3');
+  }
+
+  if (tagName === 'ellipse') {
+    const rx = parseFloat(element.getAttribute('rx') || '3');
+    const ry = parseFloat(element.getAttribute('ry') || '3');
+    return (rx + ry) / 2;
+  }
+
+  // Default small radius for other shapes
+  return 3;
+}
+
+/**
+ * Check if an element is a small dot (circle or small filled shape)
+ */
+function isDotElement(element: Element): boolean {
+  const tagName = element.tagName.toLowerCase();
+
+  // Circles are dots
+  if (tagName === 'circle') {
+    const r = parseFloat(element.getAttribute('r') || '0');
+    return r > 0 && r < 20; // Small circles only
+  }
+
+  // Small ellipses
+  if (tagName === 'ellipse') {
+    const rx = parseFloat(element.getAttribute('rx') || '0');
+    const ry = parseFloat(element.getAttribute('ry') || '0');
+    return rx > 0 && rx < 20 && ry > 0 && ry < 20;
+  }
+
+  // Small filled paths (potential dots)
+  if (tagName === 'path') {
+    const fill = element.getAttribute('fill');
+    const d = element.getAttribute('d') || '';
+    // Very short paths that are filled could be dots
+    if (fill && fill !== 'none' && d.length < 100) {
+      return true;
+    }
+  }
+
+  // Use elements could reference dot symbols
+  if (tagName === 'use') {
+    const href = element.getAttribute('href') || element.getAttribute('xlink:href') || '';
+    if (href.toLowerCase().includes('dot') || href.toLowerCase().includes('point')) {
+      return true;
+    }
+    // Generic use elements - check if they're small
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Parse SVG string and extract dots and stars
  */
 export function parseSVG(svgString: string): ParsedSVG {
   const parser = new DOMParser();
@@ -75,122 +309,103 @@ export function parseSVG(svgString: string): ParsedSVG {
     throw new Error('Invalid SVG: No SVG element found');
   }
 
-  const width = parseFloat(svg.getAttribute('width') || svg.getAttribute('viewBox')?.split(' ')[2] || '800');
-  const height = parseFloat(svg.getAttribute('height') || svg.getAttribute('viewBox')?.split(' ')[3] || '600');
+  // Get dimensions
+  const viewBox = svg.getAttribute('viewBox');
+  let width = parseFloat(svg.getAttribute('width') || '800');
+  let height = parseFloat(svg.getAttribute('height') || '600');
+
+  if (viewBox) {
+    const parts = viewBox.split(/[\s,]+/).map(Number);
+    if (parts.length >= 4) {
+      width = parts[2];
+      height = parts[3];
+    }
+  }
 
   const dots = new Map<string, Dot>();
   const lines: Line[] = [];
+  let dotIndex = 0;
+  let starIndex = 0;
 
-  // Extract circles (dots)
-  const circles = svg.querySelectorAll('circle');
-  circles.forEach((circle, index) => {
-    const cx = parseFloat(circle.getAttribute('cx') || '0');
-    const cy = parseFloat(circle.getAttribute('cy') || '0');
-    const r = parseFloat(circle.getAttribute('r') || '3');
+  // Find all potential dot and star elements
+  const allElements = svg.querySelectorAll('*');
 
-    const id = circle.getAttribute('id') || `dot-${index}`;
-    dots.set(id, {
-      id,
-      x: cx,
-      y: cy,
-      radius: r,
-      isStar: false,
-      element: circle,
-      connections: [],
-    });
-  });
+  allElements.forEach((element) => {
+    const tagName = element.tagName.toLowerCase();
 
-  // Extract polygons (potential stars)
-  const polygons = svg.querySelectorAll('polygon');
-  polygons.forEach((polygon, index) => {
-    const points = polygon.getAttribute('points');
-    if (points) {
-      const center = getPolygonCenter(points);
-      const isStar = isStarShape(points);
-      const id = polygon.getAttribute('id') || `polygon-${index}`;
-
-      dots.set(id, {
-        id,
-        x: center.x,
-        y: center.y,
-        radius: 5,
-        isStar: isStar,
-        element: polygon,
-        connections: [],
-      });
+    // Skip structural/grouping elements
+    if (['svg', 'g', 'defs', 'symbol', 'clippath', 'mask', 'pattern', 'lineargradient', 'radialgradient', 'stop', 'title', 'desc'].includes(tagName)) {
+      return;
     }
-  });
 
-  // Extract paths that might be stars (star shapes often use paths)
-  const paths = svg.querySelectorAll('path');
-  paths.forEach((path, index) => {
-    const d = path.getAttribute('d') || '';
-    const fill = path.getAttribute('fill');
-    const stroke = path.getAttribute('stroke');
+    // Skip line elements (we'll extract them separately)
+    if (['line', 'polyline'].includes(tagName)) {
+      return;
+    }
 
-    // Check if this path looks like a star or a small filled shape (dot)
-    if (isStarPath(d)) {
-      const center = getPathCenter(d);
-      const id = path.getAttribute('id') || `star-path-${index}`;
-
-      dots.set(id, {
-        id,
-        x: center.x,
-        y: center.y,
-        radius: 5,
-        isStar: true,
-        element: path,
-        connections: [],
-      });
-    } else if (isLinePath(d)) {
-      // This is a line segment path
-      const linePoints = extractLineFromPath(d);
-      linePoints.forEach((line, lineIndex) => {
-        lines.push({
-          id: `path-line-${index}-${lineIndex}`,
-          start: line.start,
-          end: line.end,
-          element: path,
+    // Check if it's a star first
+    if (isStarElement(element)) {
+      const center = getElementCenter(element);
+      if (center) {
+        const id = element.getAttribute('id') || `star-${starIndex++}`;
+        dots.set(id, {
+          id,
+          x: center.x,
+          y: center.y,
+          radius: getElementRadius(element),
+          isStar: true,
+          element,
         });
-      });
+      }
+      return;
     }
-  });
 
-  // Extract line elements
-  const lineElements = svg.querySelectorAll('line');
-  lineElements.forEach((line, index) => {
-    const x1 = parseFloat(line.getAttribute('x1') || '0');
-    const y1 = parseFloat(line.getAttribute('y1') || '0');
-    const x2 = parseFloat(line.getAttribute('x2') || '0');
-    const y2 = parseFloat(line.getAttribute('y2') || '0');
-
-    lines.push({
-      id: line.getAttribute('id') || `line-${index}`,
-      start: { x: x1, y: y1 },
-      end: { x: x2, y: y2 },
-      element: line,
-    });
-  });
-
-  // Extract polylines
-  const polylines = svg.querySelectorAll('polyline');
-  polylines.forEach((polyline, index) => {
-    const points = polyline.getAttribute('points');
-    if (points) {
-      const pointList = parsePolylinePoints(points);
-      for (let i = 0; i < pointList.length - 1; i++) {
-        lines.push({
-          id: `polyline-${index}-${i}`,
-          start: pointList[i],
-          end: pointList[i + 1],
-          element: polyline,
+    // Check if it's a dot
+    if (isDotElement(element)) {
+      const center = getElementCenter(element);
+      if (center) {
+        const id = element.getAttribute('id') || `dot-${dotIndex++}`;
+        dots.set(id, {
+          id,
+          x: center.x,
+          y: center.y,
+          radius: getElementRadius(element),
+          isStar: false,
+          element,
         });
       }
     }
   });
 
-  // Build connections between dots based on lines
-  buildConnections(dots, lines);
+  // Extract line elements for collision detection
+  svg.querySelectorAll('line').forEach((line, index) => {
+    lines.push({
+      id: `line-${index}`,
+      start: {
+        x: parseFloat(line.getAttribute('x1') || '0'),
+        y: parseFloat(line.getAttribute('y1') || '0'),
+      },
+      end: {
+        x: parseFloat(line.getAttribute('x2') || '0'),
+        y: parseFloat(line.getAttribute('y2') || '0'),
+      },
+      element: line,
+    });
+  });
+
+  svg.querySelectorAll('polyline').forEach((polyline, index) => {
+    const points = polyline.getAttribute('points') || '';
+    const coords = points.trim().split(/[\s,]+/).filter(s => s).map(Number);
+
+    for (let i = 0; i < coords.length - 3; i += 2) {
+      lines.push({
+        id: `polyline-${index}-${i}`,
+        start: { x: coords[i], y: coords[i + 1] },
+        end: { x: coords[i + 2], y: coords[i + 3] },
+        element: polyline,
+      });
+    }
+  });
 
   return {
     dots,
@@ -202,216 +417,12 @@ export function parseSVG(svgString: string): ParsedSVG {
 }
 
 /**
- * Get the center point of a polygon from its points string
+ * Calculate local density around a point
  */
-function getPolygonCenter(pointsStr: string): Point {
-  const points = pointsStr.trim().split(/[\s,]+/).map(Number);
-  let sumX = 0, sumY = 0, count = 0;
-
-  for (let i = 0; i < points.length - 1; i += 2) {
-    sumX += points[i];
-    sumY += points[i + 1];
-    count++;
-  }
-
-  return { x: sumX / count, y: sumY / count };
-}
-
-/**
- * Check if a polygon points string represents a star shape
- */
-function isStarShape(pointsStr: string): boolean {
-  const points = pointsStr.trim().split(/[\s,]+/).map(Number);
-  const numPoints = points.length / 2;
-
-  // Stars typically have 5, 6, or more points with alternating distances from center
-  if (numPoints < 5) return false;
-
-  const center = getPolygonCenter(pointsStr);
-  const distances: number[] = [];
-
-  for (let i = 0; i < points.length - 1; i += 2) {
-    distances.push(distance(center, { x: points[i], y: points[i + 1] }));
-  }
-
-  // Check for alternating pattern (characteristic of stars)
-  let alternating = true;
-  for (let i = 2; i < distances.length && alternating; i++) {
-    const pattern = Math.sign(distances[i] - distances[i - 1]);
-    const prevPattern = Math.sign(distances[i - 1] - distances[i - 2]);
-    if (pattern === prevPattern && pattern !== 0) {
-      alternating = false;
-    }
-  }
-
-  return alternating && numPoints >= 5;
-}
-
-/**
- * Check if a path d attribute represents a star
- */
-function isStarPath(d: string): boolean {
-  // Look for star-like patterns in the path
-  const commands = d.match(/[MLHVCSQTAZ][^MLHVCSQTAZ]*/gi) || [];
-
-  // A star path typically has many L (lineto) commands in a closed path
-  const lineCommands = commands.filter(cmd => cmd[0].toUpperCase() === 'L').length;
-  const isClosed = d.toUpperCase().includes('Z');
-
-  // Stars usually have 10+ line segments (5-pointed star = 10 lines) and are closed
-  return lineCommands >= 8 && isClosed;
-}
-
-/**
- * Check if a path represents a line or series of lines
- */
-function isLinePath(d: string): boolean {
-  const commands = d.match(/[MLHVCSQTAZ][^MLHVCSQTAZ]*/gi) || [];
-
-  // Simple line paths have M followed by L commands, not closed
-  const hasOnlyLines = commands.every(cmd => {
-    const type = cmd[0].toUpperCase();
-    return ['M', 'L', 'H', 'V', ' '].includes(type);
-  });
-
-  return hasOnlyLines && commands.length >= 2;
-}
-
-/**
- * Get center of a path
- */
-function getPathCenter(d: string): Point {
-  const coords = d.match(/-?\d+\.?\d*/g)?.map(Number) || [];
-  let sumX = 0, sumY = 0, count = 0;
-
-  for (let i = 0; i < coords.length - 1; i += 2) {
-    sumX += coords[i];
-    sumY += coords[i + 1];
-    count++;
-  }
-
-  return count > 0 ? { x: sumX / count, y: sumY / count } : { x: 0, y: 0 };
-}
-
-/**
- * Extract line segments from a path d attribute
- */
-function extractLineFromPath(d: string): Array<{ start: Point; end: Point }> {
-  const lines: Array<{ start: Point; end: Point }> = [];
-  const commands = d.match(/[MLHVCSQTAZ][^MLHVCSQTAZ]*/gi) || [];
-
-  let currentX = 0, currentY = 0;
-  let startX = 0, startY = 0;
-
-  commands.forEach(cmd => {
-    const type = cmd[0];
-    const coords = cmd.slice(1).trim().split(/[\s,]+/).map(Number).filter(n => !isNaN(n));
-
-    switch (type.toUpperCase()) {
-      case 'M':
-        if (type === 'M') {
-          currentX = coords[0];
-          currentY = coords[1];
-        } else {
-          currentX += coords[0];
-          currentY += coords[1];
-        }
-        startX = currentX;
-        startY = currentY;
-        break;
-      case 'L':
-        const prevX = currentX, prevY = currentY;
-        if (type === 'L') {
-          currentX = coords[0];
-          currentY = coords[1];
-        } else {
-          currentX += coords[0];
-          currentY += coords[1];
-        }
-        lines.push({
-          start: { x: prevX, y: prevY },
-          end: { x: currentX, y: currentY },
-        });
-        break;
-      case 'H':
-        lines.push({
-          start: { x: currentX, y: currentY },
-          end: { x: type === 'H' ? coords[0] : currentX + coords[0], y: currentY },
-        });
-        currentX = type === 'H' ? coords[0] : currentX + coords[0];
-        break;
-      case 'V':
-        lines.push({
-          start: { x: currentX, y: currentY },
-          end: { x: currentX, y: type === 'V' ? coords[0] : currentY + coords[0] },
-        });
-        currentY = type === 'V' ? coords[0] : currentY + coords[0];
-        break;
-      case 'Z':
-        if (currentX !== startX || currentY !== startY) {
-          lines.push({
-            start: { x: currentX, y: currentY },
-            end: { x: startX, y: startY },
-          });
-        }
-        currentX = startX;
-        currentY = startY;
-        break;
-    }
-  });
-
-  return lines;
-}
-
-/**
- * Parse polyline points string
- */
-function parsePolylinePoints(pointsStr: string): Point[] {
-  const values = pointsStr.trim().split(/[\s,]+/).map(Number);
-  const points: Point[] = [];
-
-  for (let i = 0; i < values.length - 1; i += 2) {
-    points.push({ x: values[i], y: values[i + 1] });
-  }
-
-  return points;
-}
-
-/**
- * Build connections between dots based on line endpoints
- */
-function buildConnections(dots: Map<string, Dot>, lines: Line[]): void {
-  lines.forEach(line => {
-    let startDot: Dot | null = null;
-    let endDot: Dot | null = null;
-
-    dots.forEach(dot => {
-      if (pointsMatch(line.start, dot)) {
-        startDot = dot;
-      }
-      if (pointsMatch(line.end, dot)) {
-        endDot = dot;
-      }
-    });
-
-    if (startDot && endDot && startDot.id !== endDot.id) {
-      if (!startDot.connections.includes(endDot.id)) {
-        startDot.connections.push(endDot.id);
-      }
-      if (!endDot.connections.includes(startDot.id)) {
-        endDot.connections.push(startDot.id);
-      }
-    }
-  });
-}
-
-/**
- * Calculate local density around a dot
- */
-function calculateDensity(dot: Dot, allDots: Map<string, Dot>, radius = 50): number {
+function calculateDensity(point: Point, allDots: Map<string, Dot>, radius = 50): number {
   let count = 0;
-  allDots.forEach(otherDot => {
-    if (otherDot.id !== dot.id && distance(dot, otherDot) <= radius) {
+  allDots.forEach(dot => {
+    if (distance(point, dot) <= radius) {
       count++;
     }
   });
@@ -419,151 +430,101 @@ function calculateDensity(dot: Dot, allDots: Map<string, Dot>, radius = 50): num
 }
 
 /**
- * Find connected chains of dots (paths from non-star to star)
+ * Build paths through dots using nearest-neighbor, ending at stars
  */
-export function findChains(dots: Map<string, Dot>): Dot[][] {
-  const chains: Dot[][] = [];
+function buildPaths(dots: Map<string, Dot>): Dot[][] {
+  const paths: Dot[][] = [];
   const visited = new Set<string>();
 
-  // Find all endpoint dots (stars or dots with only one connection)
-  const endpoints: Dot[] = [];
-  const starEndpoints: Dot[] = [];
+  // Separate stars and regular dots
+  const stars: Dot[] = [];
+  const regularDots: Dot[] = [];
 
   dots.forEach(dot => {
     if (dot.isStar) {
-      starEndpoints.push(dot);
-    } else if (dot.connections.length === 1) {
-      endpoints.push(dot);
+      stars.push(dot);
+    } else {
+      regularDots.push(dot);
     }
   });
 
-  // Start chains from non-star endpoints
-  const startPoints = endpoints.length > 0 ? endpoints : Array.from(dots.values()).filter(d => d.connections.length > 0);
+  // If no structure info, use nearest-neighbor starting from dots furthest from stars
+  // Sort regular dots by distance to nearest star (furthest first)
+  regularDots.sort((a, b) => {
+    const distA = stars.length > 0 ? Math.min(...stars.map(s => distance(a, s))) : 0;
+    const distB = stars.length > 0 ? Math.min(...stars.map(s => distance(b, s))) : 0;
+    return distB - distA;
+  });
 
-  startPoints.forEach(startDot => {
-    if (visited.has(startDot.id)) return;
+  // Build paths using nearest-neighbor
+  for (const startDot of regularDots) {
+    if (visited.has(startDot.id)) continue;
 
-    const chain: Dot[] = [];
-    let current: Dot | undefined = startDot;
+    const path: Dot[] = [];
+    let current: Dot | null = startDot;
 
     while (current && !visited.has(current.id)) {
       visited.add(current.id);
-      chain.push(current);
+      path.push(current);
 
-      // If we hit a star, end the chain
+      // If we hit a star, end the path
       if (current.isStar) break;
 
-      // Find next unvisited connected dot
-      current = current.connections
-        .map(id => dots.get(id))
-        .find(d => d && !visited.has(d.id)) as Dot | undefined;
-    }
+      // Find nearest unvisited dot or star
+      let nearest: Dot | null = null;
+      let nearestDist = Infinity;
 
-    if (chain.length > 0) {
-      chains.push(chain);
-    }
-  });
-
-  // Handle any remaining unvisited dots (disconnected or cycles)
-  dots.forEach(dot => {
-    if (!visited.has(dot.id) && dot.connections.length > 0) {
-      const chain: Dot[] = [];
-      let current: Dot | undefined = dot;
-
-      while (current && !visited.has(current.id)) {
-        visited.add(current.id);
-        chain.push(current);
-        current = current.connections
-          .map(id => dots.get(id))
-          .find(d => d && !visited.has(d.id)) as Dot | undefined;
-      }
-
-      if (chain.length > 0) {
-        chains.push(chain);
-      }
-    }
-  });
-
-  return chains;
-}
-
-/**
- * Find the best position for a number label
- */
-function findNumberPosition(
-  dot: Dot,
-  dots: Map<string, Dot>,
-  lines: Line[],
-  existingPlacements: NumberPlacement[],
-  fontSize: number
-): Point {
-  const labelWidth = fontSize * 1.5; // Approximate width based on font size
-  const labelHeight = fontSize;
-
-  // Try positions around the dot (8 directions)
-  const angles = [0, Math.PI/4, Math.PI/2, 3*Math.PI/4, Math.PI, -3*Math.PI/4, -Math.PI/2, -Math.PI/4];
-  const baseDistance = dot.radius + NUMBER_PADDING + fontSize / 2;
-
-  let bestPosition: Point = { x: dot.x + baseDistance, y: dot.y };
-  let bestScore = -Infinity;
-
-  for (const angle of angles) {
-    for (let distMult = 1; distMult <= 2; distMult += 0.5) {
-      const testDist = baseDistance * distMult;
-      const testPos: Point = {
-        x: dot.x + Math.cos(angle) * testDist,
-        y: dot.y + Math.sin(angle) * testDist,
-      };
-
-      let score = 100; // Base score
-
-      // Penalize collision with other dots
-      dots.forEach(otherDot => {
-        const dist = distance(testPos, otherDot);
-        if (dist < otherDot.radius + labelWidth / 2) {
-          score -= 50;
-        } else if (dist < otherDot.radius + labelWidth) {
-          score -= 20;
+      dots.forEach(dot => {
+        if (!visited.has(dot.id)) {
+          const dist = distance(current!, dot);
+          if (dist < nearestDist) {
+            nearestDist = dist;
+            nearest = dot;
+          }
         }
       });
 
-      // Penalize collision with lines
-      lines.forEach(line => {
-        const lineDist = pointToLineDistance(testPos, line.start, line.end);
-        if (lineDist < labelHeight / 2) {
-          score -= 40;
-        } else if (lineDist < labelHeight) {
-          score -= 15;
-        }
-      });
-
-      // Penalize collision with existing number placements
-      existingPlacements.forEach(placement => {
-        const dist = distance(testPos, placement.position);
-        const minDist = (labelWidth + placement.fontSize * 1.5) / 2;
-        if (dist < minDist) {
-          score -= 60;
-        } else if (dist < minDist * 1.5) {
-          score -= 25;
-        }
-      });
-
-      // Prefer positions that are farther from the original dot (more visible)
-      score += testDist * 0.5;
-
-      // Prefer certain angles (top-right, top-left are generally clearer)
-      if (angle === -Math.PI/4 || angle === -3*Math.PI/4) {
-        score += 5;
+      // Only continue if the nearest is reasonably close
+      // Use adaptive threshold based on average spacing
+      const maxJump = 100; // Maximum distance to jump
+      if (nearest && nearestDist < maxJump) {
+        current = nearest;
+      } else {
+        current = null;
       }
+    }
 
-      if (score > bestScore) {
-        bestScore = score;
-        bestPosition = testPos;
-      }
+    if (path.length > 0) {
+      paths.push(path);
     }
   }
 
-  return bestPosition;
+  // Add any remaining unvisited dots (including stars)
+  dots.forEach(dot => {
+    if (!visited.has(dot.id)) {
+      visited.add(dot.id);
+      paths.push([dot]);
+    }
+  });
+
+  return paths;
+}
+
+/**
+ * Calculate appropriate font size based on local density
+ */
+function calculateFontSize(dot: Dot, allDots: Map<string, Dot>): number {
+  const density = calculateDensity(dot, allDots, 30);
+
+  if (density > 6) {
+    return MIN_FONT_SIZE;
+  } else if (density > 4) {
+    return MIN_FONT_SIZE + 1;
+  } else if (density > 2) {
+    return MIN_FONT_SIZE + 2;
+  }
+
+  return DEFAULT_FONT_SIZE;
 }
 
 /**
@@ -577,14 +538,9 @@ function pointToLineDistance(point: Point, lineStart: Point, lineEnd: Point): nu
 
   const dot = A * C + B * D;
   const lenSq = C * C + D * D;
-  let param = -1;
-
-  if (lenSq !== 0) {
-    param = dot / lenSq;
-  }
+  let param = lenSq !== 0 ? dot / lenSq : -1;
 
   let xx, yy;
-
   if (param < 0) {
     xx = lineStart.x;
     yy = lineStart.y;
@@ -596,48 +552,135 @@ function pointToLineDistance(point: Point, lineStart: Point, lineEnd: Point): nu
     yy = lineStart.y + param * D;
   }
 
-  const dx = point.x - xx;
-  const dy = point.y - yy;
-  return Math.sqrt(dx * dx + dy * dy);
+  return distance(point, { x: xx, y: yy });
 }
 
 /**
- * Calculate appropriate font size based on local density
+ * Find the best position for a number label
  */
-function calculateFontSize(dot: Dot, dots: Map<string, Dot>): number {
-  const density = calculateDensity(dot, dots, 40);
+function findNumberPosition(
+  dot: Dot,
+  allDots: Map<string, Dot>,
+  lines: Line[],
+  existingPlacements: NumberPlacement[],
+  fontSize: number
+): Point {
+  const labelWidth = fontSize * (dot.number && dot.number >= 100 ? 2.5 : dot.number && dot.number >= 10 ? 1.8 : 1.2);
+  const labelHeight = fontSize;
+  const baseDistance = dot.radius + NUMBER_PADDING + fontSize / 2;
 
-  if (density > 5) {
-    return MIN_FONT_SIZE;
-  } else if (density > 3) {
-    return MIN_FONT_SIZE + 2;
-  } else if (density > 1) {
-    return DEFAULT_FONT_SIZE - 2;
+  // Try 16 positions around the dot
+  const angles: number[] = [];
+  for (let i = 0; i < 16; i++) {
+    angles.push((i * Math.PI * 2) / 16);
   }
 
-  return DEFAULT_FONT_SIZE;
+  let bestPosition: Point = { x: dot.x + baseDistance, y: dot.y - baseDistance };
+  let bestScore = -Infinity;
+
+  for (const angle of angles) {
+    for (let distMult = 1; distMult <= 2.5; distMult += 0.5) {
+      const testDist = baseDistance * distMult;
+      const testPos: Point = {
+        x: dot.x + Math.cos(angle) * testDist,
+        y: dot.y + Math.sin(angle) * testDist,
+      };
+
+      let score = 100;
+
+      // Penalize collision with other dots
+      allDots.forEach(otherDot => {
+        if (otherDot.id === dot.id) return;
+        const dist = distance(testPos, otherDot);
+        if (dist < otherDot.radius + labelWidth / 2 + 2) {
+          score -= 100;
+        } else if (dist < otherDot.radius + labelWidth) {
+          score -= 30;
+        }
+      });
+
+      // Penalize collision with lines
+      lines.forEach(line => {
+        const lineDist = pointToLineDistance(testPos, line.start, line.end);
+        if (lineDist < labelHeight / 2 + 2) {
+          score -= 80;
+        } else if (lineDist < labelHeight) {
+          score -= 20;
+        }
+      });
+
+      // Penalize collision with existing number placements
+      existingPlacements.forEach(placement => {
+        const dist = distance(testPos, placement.position);
+        const minDist = (labelWidth + placement.fontSize * 1.5) / 2 + 2;
+        if (dist < minDist) {
+          score -= 120;
+        } else if (dist < minDist * 1.5) {
+          score -= 40;
+        }
+      });
+
+      // Prefer top-right, top, top-left positions
+      if (angle >= -Math.PI && angle <= 0) {
+        score += 10;
+      }
+
+      // Slight preference for closer positions
+      score -= distMult * 3;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestPosition = testPos;
+      }
+    }
+  }
+
+  return bestPosition;
 }
 
 /**
- * Number the dots in the puzzle
+ * Number all dots in the puzzle
  */
 export function numberDots(parsed: ParsedSVG): NumberPlacement[] {
   const placements: NumberPlacement[] = [];
-  const chains = findChains(parsed.dots);
+
+  if (parsed.dots.size === 0) {
+    return placements;
+  }
+
+  // Build paths through the dots
+  const paths = buildPaths(parsed.dots);
+
+  // Sort paths: longer paths first, then by starting point density
+  paths.sort((a, b) => {
+    if (b.length !== a.length) {
+      return b.length - a.length;
+    }
+    const densityA = a.length > 0 ? calculateDensity(a[0], parsed.dots) : 0;
+    const densityB = b.length > 0 ? calculateDensity(b[0], parsed.dots) : 0;
+    return densityB - densityA;
+  });
 
   let currentNumber = 1;
 
-  // Sort chains so that high-density starting points come first
-  chains.sort((a, b) => {
-    const densityA = a.length > 0 ? calculateDensity(a[0], parsed.dots) : 0;
-    const densityB = b.length > 0 ? calculateDensity(b[0], parsed.dots) : 0;
-    return densityB - densityA; // Higher density first
-  });
+  // Number dots along each path
+  paths.forEach(path => {
+    path.forEach(dot => {
+      // Skip if already numbered (shouldn't happen, but safety check)
+      if (dot.number !== undefined) return;
 
-  chains.forEach(chain => {
-    chain.forEach(dot => {
       const fontSize = calculateFontSize(dot, parsed.dots);
-      const position = findNumberPosition(dot, parsed.dots, parsed.lines, placements, fontSize);
+
+      // Temporarily assign number for position calculation
+      dot.number = currentNumber;
+
+      const position = findNumberPosition(
+        dot,
+        parsed.dots,
+        parsed.lines,
+        placements,
+        fontSize
+      );
 
       placements.push({
         dotId: dot.id,
@@ -646,30 +689,10 @@ export function numberDots(parsed: ParsedSVG): NumberPlacement[] {
         fontSize,
       });
 
-      dot.number = currentNumber;
       dot.numberPosition = position;
       dot.fontSize = fontSize;
-
       currentNumber++;
     });
-  });
-
-  // Handle disconnected dots
-  parsed.dots.forEach(dot => {
-    if (dot.number === undefined) {
-      const fontSize = calculateFontSize(dot, parsed.dots);
-      const position = findNumberPosition(dot, parsed.dots, parsed.lines, placements, fontSize);
-
-      placements.push({
-        dotId: dot.id,
-        number: currentNumber,
-        position,
-        fontSize,
-      });
-
-      dot.number = currentNumber;
-      currentNumber++;
-    }
   });
 
   return placements;
@@ -687,19 +710,26 @@ export function generateNumberedSVG(parsed: ParsedSVG, placements: NumberPlaceme
     throw new Error('Invalid SVG');
   }
 
+  // Remove any existing puzzle-numbers group
+  const existingNumbers = svg.querySelector('#puzzle-numbers');
+  if (existingNumbers) {
+    existingNumbers.remove();
+  }
+
   // Add a group for numbers
   const numbersGroup = doc.createElementNS('http://www.w3.org/2000/svg', 'g');
   numbersGroup.setAttribute('id', 'puzzle-numbers');
-  numbersGroup.setAttribute('font-family', 'Arial, sans-serif');
-  numbersGroup.setAttribute('fill', '#333');
+  numbersGroup.setAttribute('font-family', 'Arial, Helvetica, sans-serif');
+  numbersGroup.setAttribute('font-weight', 'bold');
 
   placements.forEach(placement => {
     const text = doc.createElementNS('http://www.w3.org/2000/svg', 'text');
-    text.setAttribute('x', placement.position.x.toFixed(2));
-    text.setAttribute('y', placement.position.y.toFixed(2));
-    text.setAttribute('font-size', placement.fontSize.toString());
+    text.setAttribute('x', placement.position.x.toFixed(1));
+    text.setAttribute('y', placement.position.y.toFixed(1));
+    text.setAttribute('font-size', placement.fontSize.toFixed(1));
     text.setAttribute('text-anchor', 'middle');
-    text.setAttribute('dominant-baseline', 'middle');
+    text.setAttribute('dominant-baseline', 'central');
+    text.setAttribute('fill', '#000');
     text.setAttribute('data-dot-id', placement.dotId);
     text.textContent = placement.number.toString();
 
@@ -708,7 +738,6 @@ export function generateNumberedSVG(parsed: ParsedSVG, placements: NumberPlaceme
 
   svg.appendChild(numbersGroup);
 
-  // Serialize back to string
   const serializer = new XMLSerializer();
   return serializer.serializeToString(svg);
 }
@@ -729,16 +758,15 @@ export function removeLines(svgString: string): string {
   // Remove polyline elements
   svg.querySelectorAll('polyline').forEach(el => el.remove());
 
-  // Remove path elements that look like lines (not stars or complex shapes)
-  svg.querySelectorAll('path').forEach(path => {
-    const d = path.getAttribute('d') || '';
-    if (isLinePath(d) && !isStarPath(d)) {
-      path.remove();
-    }
-  });
-
   const serializer = new XMLSerializer();
   return serializer.serializeToString(svg);
+}
+
+/**
+ * Find connected chains based on explicit line connections
+ */
+export function findChains(dots: Map<string, Dot>): Dot[][] {
+  return buildPaths(dots);
 }
 
 /**
@@ -749,44 +777,35 @@ export function createSampleSVG(): string {
 <svg xmlns="http://www.w3.org/2000/svg" width="600" height="400" viewBox="0 0 600 400">
   <rect width="600" height="400" fill="#fff"/>
 
-  <!-- A simple house shape made with dots and lines -->
+  <!-- Simple house with dots and a star at top -->
+  <circle cx="100" cy="300" r="4" fill="#333"/>
+  <circle cx="200" cy="300" r="4" fill="#333"/>
+  <circle cx="200" cy="200" r="4" fill="#333"/>
+  <circle cx="150" cy="150" r="4" fill="#333"/>
+  <circle cx="100" cy="200" r="4" fill="#333"/>
 
-  <!-- Dots (circles) -->
-  <circle cx="150" cy="300" r="4" fill="#333" id="dot1"/>
-  <circle cx="250" cy="300" r="4" fill="#333" id="dot2"/>
-  <circle cx="250" cy="200" r="4" fill="#333" id="dot3"/>
-  <circle cx="200" cy="150" r="4" fill="#333" id="dot4"/>
-  <circle cx="150" cy="200" r="4" fill="#333" id="dot5"/>
+  <!-- Star at roof peak -->
+  <text x="150" y="100" font-size="16" text-anchor="middle">★</text>
 
-  <!-- Star at the top (endpoint) -->
-  <polygon points="200,100 205,115 220,115 208,125 213,140 200,130 187,140 192,125 180,115 195,115" fill="#FFD700" stroke="#333" id="star1"/>
+  <!-- Guide lines (will be removed in final) -->
+  <line x1="100" y1="300" x2="200" y2="300" stroke="#ccc" stroke-width="1"/>
+  <line x1="200" y1="300" x2="200" y2="200" stroke="#ccc" stroke-width="1"/>
+  <line x1="200" y1="200" x2="150" y2="150" stroke="#ccc" stroke-width="1"/>
+  <line x1="150" y1="150" x2="150" y2="100" stroke="#ccc" stroke-width="1"/>
+  <line x1="150" y1="150" x2="100" y2="200" stroke="#ccc" stroke-width="1"/>
+  <line x1="100" y1="200" x2="100" y2="300" stroke="#ccc" stroke-width="1"/>
 
-  <!-- Lines connecting dots -->
-  <line x1="150" y1="300" x2="250" y2="300" stroke="#999" stroke-width="1"/>
-  <line x1="250" y1="300" x2="250" y2="200" stroke="#999" stroke-width="1"/>
-  <line x1="250" y1="200" x2="200" y2="150" stroke="#999" stroke-width="1"/>
-  <line x1="200" y1="150" x2="200" y2="100" stroke="#999" stroke-width="1"/>
-  <line x1="200" y1="150" x2="150" y2="200" stroke="#999" stroke-width="1"/>
-  <line x1="150" y1="200" x2="150" y2="300" stroke="#999" stroke-width="1"/>
+  <!-- Second shape - simple triangle tree -->
+  <circle cx="400" cy="320" r="4" fill="#333"/>
+  <circle cx="400" cy="250" r="4" fill="#333"/>
+  <circle cx="350" cy="200" r="4" fill="#333"/>
+  <circle cx="450" cy="200" r="4" fill="#333"/>
+  <text x="400" y="150" font-size="16" text-anchor="middle">★</text>
 
-  <!-- Another shape - a tree -->
-  <circle cx="400" cy="350" r="4" fill="#333" id="dot6"/>
-  <circle cx="400" cy="280" r="4" fill="#333" id="dot7"/>
-  <circle cx="350" cy="250" r="4" fill="#333" id="dot8"/>
-  <circle cx="450" cy="250" r="4" fill="#333" id="dot9"/>
-  <circle cx="370" cy="200" r="4" fill="#333" id="dot10"/>
-  <circle cx="430" cy="200" r="4" fill="#333" id="dot11"/>
-
-  <!-- Star at tree top -->
-  <polygon points="400,150 405,165 420,165 408,175 413,190 400,180 387,190 392,175 380,165 395,165" fill="#FFD700" stroke="#333" id="star2"/>
-
-  <!-- Tree lines -->
-  <line x1="400" y1="350" x2="400" y2="280" stroke="#999" stroke-width="1"/>
-  <line x1="400" y1="280" x2="350" y2="250" stroke="#999" stroke-width="1"/>
-  <line x1="400" y1="280" x2="450" y2="250" stroke="#999" stroke-width="1"/>
-  <line x1="350" y1="250" x2="370" y2="200" stroke="#999" stroke-width="1"/>
-  <line x1="450" y1="250" x2="430" y2="200" stroke="#999" stroke-width="1"/>
-  <line x1="370" y1="200" x2="400" y2="150" stroke="#999" stroke-width="1"/>
-  <line x1="430" y1="200" x2="400" y2="150" stroke="#999" stroke-width="1"/>
+  <line x1="400" y1="320" x2="400" y2="250" stroke="#ccc" stroke-width="1"/>
+  <line x1="400" y1="250" x2="350" y2="200" stroke="#ccc" stroke-width="1"/>
+  <line x1="400" y1="250" x2="450" y2="200" stroke="#ccc" stroke-width="1"/>
+  <line x1="350" y1="200" x2="400" y2="150" stroke="#ccc" stroke-width="1"/>
+  <line x1="450" y1="200" x2="400" y2="150" stroke="#ccc" stroke-width="1"/>
 </svg>`;
 }

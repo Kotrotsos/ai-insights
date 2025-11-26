@@ -86,10 +86,15 @@ export default function PuzzleNumbererPage() {
       setParsedSVG(parsed);
 
       if (parsed.dots.size === 0) {
-        setError("No dots found in the SVG. Make sure the SVG contains circle elements for dots.");
+        setError("No dots found in the SVG. Make sure the SVG contains: circle elements, use elements, or small filled paths for dots.");
         setIsProcessing(false);
         return;
       }
+
+      console.log(`Parsed SVG: ${parsed.dots.size} dots/stars found, ${parsed.lines.length} lines`);
+      Array.from(parsed.dots.values()).forEach(dot => {
+        console.log(`  - ${dot.id}: (${dot.x.toFixed(1)}, ${dot.y.toFixed(1)}) ${dot.isStar ? 'STAR' : 'dot'}`);
+      });
 
       // Number the dots
       const numberPlacements = numberDots(parsed);
@@ -316,16 +321,24 @@ export default function PuzzleNumbererPage() {
 
                 {/* Stats */}
                 <div className="pt-4 border-t space-y-2">
-                  <h4 className="font-medium">Statistics</h4>
+                  <h4 className="font-medium">Detection Results</h4>
                   {parsedSVG && (
                     <dl className="text-sm space-y-1">
                       <div className="flex justify-between">
-                        <dt className="text-muted-foreground">Total Dots:</dt>
+                        <dt className="text-muted-foreground">Total Elements:</dt>
                         <dd>{parsedSVG.dots.size}</dd>
+                      </div>
+                      <div className="flex justify-between">
+                        <dt className="text-muted-foreground">Regular Dots:</dt>
+                        <dd>{Array.from(parsedSVG.dots.values()).filter(d => !d.isStar).length}</dd>
                       </div>
                       <div className="flex justify-between">
                         <dt className="text-muted-foreground">Star Endpoints:</dt>
                         <dd>{Array.from(parsedSVG.dots.values()).filter(d => d.isStar).length}</dd>
+                      </div>
+                      <div className="flex justify-between">
+                        <dt className="text-muted-foreground">Numbers Added:</dt>
+                        <dd className="font-semibold text-green-600">{placements.length}</dd>
                       </div>
                       <div className="flex justify-between">
                         <dt className="text-muted-foreground">Line Segments:</dt>
@@ -333,11 +346,33 @@ export default function PuzzleNumbererPage() {
                       </div>
                       <div className="flex justify-between">
                         <dt className="text-muted-foreground">Canvas Size:</dt>
-                        <dd>{parsedSVG.width} x {parsedSVG.height}</dd>
+                        <dd>{Math.round(parsedSVG.width)} x {Math.round(parsedSVG.height)}</dd>
                       </div>
                     </dl>
                   )}
                 </div>
+
+                {/* Debug info */}
+                {parsedSVG && parsedSVG.dots.size > 0 && (
+                  <div className="pt-4 border-t">
+                    <details className="text-xs">
+                      <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                        Debug: Element Details
+                      </summary>
+                      <div className="mt-2 max-h-40 overflow-auto bg-muted/50 rounded p-2">
+                        {Array.from(parsedSVG.dots.values()).slice(0, 20).map((dot, i) => (
+                          <div key={dot.id} className="py-0.5">
+                            {i + 1}. {dot.id}: ({Math.round(dot.x)}, {Math.round(dot.y)})
+                            {dot.isStar ? ' ★' : ' •'}
+                          </div>
+                        ))}
+                        {parsedSVG.dots.size > 20 && (
+                          <div className="text-muted-foreground">...and {parsedSVG.dots.size - 20} more</div>
+                        )}
+                      </div>
+                    </details>
+                  </div>
+                )}
 
                 {/* Re-process button */}
                 <Button
