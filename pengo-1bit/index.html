@@ -1,0 +1,756 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pengo 1-Bit</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #1a1a1a; display: flex; justify-content: center; align-items: center; height: 100vh; }
+  canvas { image-rendering: pixelated; border: 2px solid #222; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+
+// ── Constants ──
+const COLS = 13, ROWS = 15;
+const CELL = 32;
+const UI_H = 40;
+const W = (COLS + 2) * CELL;        // +2 for walls
+const H = (ROWS + 2) * CELL + UI_H;
+const BG = "#d0d0d0";
+const FG = "#1a1a1a";
+const WALL_COLOR = "#333";
+const DIAMOND_COLOR = "#555";
+const ROUND_TIME = 60;
+const TOTAL_SNOBEES = 3;
+const TOTAL_EGGS = 5;
+const DIAMOND_COUNT = 3;
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+canvas.width = W;
+canvas.height = H;
+
+// ── Enums ──
+const EMPTY = 0, BLOCK = 1, DIAMOND = 2, WALL = 3, EGG_BLOCK = 4;
+const DIR = { up: {dx:0,dy:-1}, down: {dx:0,dy:1}, left: {dx:-1,dy:0}, right: {dx:1,dy:0} };
+const DIRS = ["up","down","left","right"];
+
+// ── State ──
+let state = "title"; // title | playing | roundwin | gameover | paused
+let grid = [];
+let pengo = { x:0, y:0, dir:"down", pushAnim:0, alive:true };
+let snobees = [];
+let score = 0;
+let round = 1;
+let lives = 3;
+let timer = ROUND_TIME;
+let timerAcc = 0;
+let eggCount = 0;
+let stunTimer = 0;     // global stun from diamond line
+let wallShake = { active:false, side:"", timer:0 };
+let flashTimer = 0;    // egg flash at round start
+let frameCount = 0;
+let keys = {};
+let moveTimer = 0;
+const MOVE_DELAY = 140; // ms between moves
+let actionPressed = false;
+let lastTime = 0;
+
+// ── Grid helpers ──
+function inGrid(x, y) { return x >= 0 && x < COLS && y >= 0 && y < ROWS; }
+function cell(x, y) { return inGrid(x,y) ? grid[y][x] : WALL; }
+function setCell(x, y, v) { if (inGrid(x,y)) grid[y][x] = v; }
+function isWall(x, y) { return x < 0 || x >= COLS || y < 0 || y >= ROWS; }
+function blocked(x, y) { return isWall(x,y) || cell(x,y) !== EMPTY; }
+function snobeeAt(x, y) { return snobees.find(s => s.x === x && s.y === y && s.alive); }
+
+// ── Grid to screen ──
+function sx(gx) { return (gx + 1) * CELL; }
+function sy(gy) { return (gy + 1) * CELL + UI_H; }
+
+// ── Init round ──
+function initRound() {
+  grid = [];
+  for (let y = 0; y < ROWS; y++) {
+    grid[y] = [];
+    for (let x = 0; x < COLS; x++) {
+      grid[y][x] = EMPTY;
+    }
+  }
+
+  // Place blocks (~50% fill, leaving border row clear)
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      if (Math.random() < 0.5) grid[y][x] = BLOCK;
+    }
+  }
+
+  // Clear pengo start area (bottom-center)
+  let px = Math.floor(COLS / 2), py = ROWS - 1;
+  for (let dy = -1; dy <= 0; dy++)
+    for (let dx = -1; dx <= 1; dx++)
+      if (inGrid(px+dx, py+dy)) setCell(px+dx, py+dy, EMPTY);
+
+  pengo = { x: px, y: py, dir: "down", pushAnim: 0, alive: true };
+
+  // Place diamonds
+  let placed = 0;
+  while (placed < DIAMOND_COUNT) {
+    let rx = Math.floor(Math.random() * COLS);
+    let ry = Math.floor(Math.random() * ROWS);
+    if (grid[ry][rx] === BLOCK) {
+      grid[ry][rx] = DIAMOND;
+      placed++;
+    }
+  }
+
+  // Place egg blocks
+  eggCount = 0;
+  let eggsPlaced = 0;
+  while (eggsPlaced < TOTAL_EGGS) {
+    let rx = Math.floor(Math.random() * COLS);
+    let ry = Math.floor(Math.random() * ROWS);
+    if (grid[ry][rx] === BLOCK) {
+      grid[ry][rx] = EGG_BLOCK;
+      eggsPlaced++;
+      eggCount++;
+    }
+  }
+
+  // Place initial snobees in empty spots
+  snobees = [];
+  let sPlaced = 0;
+  while (sPlaced < TOTAL_SNOBEES) {
+    let rx = Math.floor(Math.random() * COLS);
+    let ry = Math.floor(Math.random() * (ROWS - 3)); // upper area
+    if (grid[ry][rx] === EMPTY && !(rx === px && ry === py)) {
+      snobees.push({ x: rx, y: ry, alive: true, stunned: 0, moveTimer: 0, dir: DIRS[Math.floor(Math.random()*4)] });
+      sPlaced++;
+    }
+  }
+
+  timer = ROUND_TIME;
+  timerAcc = 0;
+  stunTimer = 0;
+  wallShake = { active: false, side: "", timer: 0 };
+  flashTimer = 2000; // 2s egg flash
+  state = "playing";
+}
+
+// ── Push / Crush block ──
+function pushBlock(bx, by, dx, dy) {
+  let c = cell(bx, by);
+  if (c === DIAMOND) return; // cannot move or crush diamonds
+
+  // Check if block can slide
+  let nx = bx + dx, ny = by + dy;
+  if (!isWall(nx, ny) && cell(nx, ny) === EMPTY && !snobeeAt(nx, ny)) {
+    // Slide until hitting something
+    setCell(bx, by, EMPTY);
+    let cx = bx, cy = by;
+    while (true) {
+      let nnx = cx + dx, nny = cy + dy;
+      // Kill snobees in path
+      let hit = snobeeAt(nnx, nny);
+      if (hit) {
+        hit.alive = false;
+        score += 400;
+        hatchEgg();
+      }
+      if (isWall(nnx, nny) || cell(nnx, nny) !== EMPTY) {
+        setCell(cx, cy, c);
+        break;
+      }
+      cx = nnx;
+      cy = nny;
+    }
+  } else {
+    // Cannot slide: crush it (unless diamond)
+    if (c === EGG_BLOCK) {
+      setCell(bx, by, EMPTY);
+      eggCount--;
+      score += 100;
+    } else if (c === BLOCK) {
+      setCell(bx, by, EMPTY);
+      score += 30;
+    }
+  }
+}
+
+// ── Hatch egg ──
+function hatchEgg() {
+  if (eggCount <= 0) return;
+  // Find an egg block and hatch it
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      if (grid[y][x] === EGG_BLOCK) {
+        grid[y][x] = EMPTY;
+        eggCount--;
+        snobees.push({ x, y, alive: true, stunned: 0, moveTimer: 0, dir: DIRS[Math.floor(Math.random()*4)] });
+        return;
+      }
+    }
+  }
+}
+
+// ── Wall shake ──
+function doWallShake(side) {
+  wallShake = { active: true, side, timer: 400 };
+  // Stun snobees touching that wall
+  snobees.forEach(s => {
+    if (!s.alive) return;
+    if ((side === "up" && s.y === 0) ||
+        (side === "down" && s.y === ROWS-1) ||
+        (side === "left" && s.x === 0) ||
+        (side === "right" && s.x === COLS-1)) {
+      s.stunned = 3000;
+    }
+  });
+}
+
+// ── Check diamond line bonus ──
+function checkDiamondLine() {
+  // Check horizontal lines
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x <= COLS - 3; x++) {
+      if (cell(x,y) === DIAMOND && cell(x+1,y) === DIAMOND && cell(x+2,y) === DIAMOND) {
+        score += 10000;
+        stunAllSnobees();
+        return;
+      }
+    }
+  }
+  // Check vertical lines
+  for (let x = 0; x < COLS; x++) {
+    for (let y = 0; y <= ROWS - 3; y++) {
+      if (cell(x,y) === DIAMOND && cell(x,y+1) === DIAMOND && cell(x,y+2) === DIAMOND) {
+        score += 10000;
+        stunAllSnobees();
+        return;
+      }
+    }
+  }
+}
+
+function stunAllSnobees() {
+  stunTimer = 4000;
+  snobees.forEach(s => { if (s.alive) s.stunned = 4000; });
+}
+
+// ── Sno-Bee AI ──
+function updateSnobee(s, dt) {
+  if (!s.alive) return;
+  if (s.stunned > 0) { s.stunned -= dt; return; }
+
+  s.moveTimer -= dt;
+  if (s.moveTimer > 0) return;
+  s.moveTimer = 300 + Math.random() * 300;
+
+  // Simple chase AI: move toward pengo with some randomness
+  let dx = pengo.x - s.x;
+  let dy = pengo.y - s.y;
+  let choices = [];
+
+  if (dx > 0) choices.push("right");
+  if (dx < 0) choices.push("left");
+  if (dy > 0) choices.push("down");
+  if (dy < 0) choices.push("up");
+
+  // Add random direction sometimes
+  if (Math.random() < 0.3) choices.push(DIRS[Math.floor(Math.random()*4)]);
+
+  // Shuffle and try
+  for (let i = choices.length - 1; i > 0; i--) {
+    let j = Math.floor(Math.random() * (i + 1));
+    [choices[i], choices[j]] = [choices[j], choices[i]];
+  }
+
+  for (let dir of choices) {
+    let d = DIR[dir];
+    let nx = s.x + d.dx, ny = s.y + d.dy;
+    if (!isWall(nx, ny) && cell(nx, ny) === EMPTY && !snobeeAt(nx, ny)) {
+      s.x = nx;
+      s.y = ny;
+      s.dir = dir;
+      // Check if snobee touches pengo
+      if (s.x === pengo.x && s.y === pengo.y) {
+        killPengo();
+      }
+      return;
+    }
+    // Sno-Bees can break regular blocks
+    if (!isWall(nx, ny) && cell(nx, ny) === BLOCK && Math.random() < 0.1) {
+      setCell(nx, ny, EMPTY);
+      return;
+    }
+  }
+}
+
+function killPengo() {
+  if (!pengo.alive) return;
+  pengo.alive = false;
+  lives--;
+  if (lives <= 0) {
+    state = "gameover";
+  } else {
+    setTimeout(() => {
+      // Respawn
+      pengo.x = Math.floor(COLS / 2);
+      pengo.y = ROWS - 1;
+      if (cell(pengo.x, pengo.y) !== EMPTY) setCell(pengo.x, pengo.y, EMPTY);
+      pengo.alive = true;
+      pengo.dir = "down";
+    }, 1000);
+  }
+}
+
+// ── Check round end ──
+function checkRoundEnd() {
+  let aliveSnobees = snobees.filter(s => s.alive).length;
+  if (aliveSnobees === 0 && eggCount === 0) {
+    // Time bonus
+    let timeBonus = Math.max(0, Math.floor(timer)) * 100;
+    score += timeBonus;
+    state = "roundwin";
+    setTimeout(() => {
+      round++;
+      initRound();
+    }, 2000);
+  }
+}
+
+// ── Input ──
+document.addEventListener("keydown", e => {
+  keys[e.key] = true;
+  if (e.key === " " || e.key === "Enter" || e.key.startsWith("Arrow")) e.preventDefault();
+
+  if (state === "title" && (e.key === " " || e.key === "Enter")) {
+    score = 0; round = 1; lives = 3;
+    initRound();
+    return;
+  }
+  if (state === "gameover" && (e.key === " " || e.key === "Enter")) {
+    state = "title";
+    return;
+  }
+  if (state === "playing" && (e.key === " " || e.key === "Enter")) {
+    actionPressed = true;
+  }
+});
+document.addEventListener("keyup", e => { keys[e.key] = false; });
+
+// ── Draw helpers ──
+function drawRect(x, y, w, h, fill, stroke) {
+  if (fill) { ctx.fillStyle = fill; ctx.fillRect(x, y, w, h); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h); }
+}
+
+function drawBlock(gx, gy) {
+  let x = sx(gx), y = sy(gy);
+  ctx.fillStyle = FG;
+  ctx.fillRect(x + 2, y + 2, CELL - 4, CELL - 4);
+  // Cross-hatch pattern for ice
+  ctx.strokeStyle = BG;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x + 6, y + 2); ctx.lineTo(x + 6, y + CELL - 2);
+  ctx.moveTo(x + CELL - 6, y + 2); ctx.lineTo(x + CELL - 6, y + CELL - 2);
+  ctx.moveTo(x + 2, y + 10); ctx.lineTo(x + CELL - 2, y + 10);
+  ctx.moveTo(x + 2, y + CELL - 10); ctx.lineTo(x + CELL - 2, y + CELL - 10);
+  ctx.stroke();
+}
+
+function drawEggBlock(gx, gy) {
+  let x = sx(gx), y = sy(gy);
+  ctx.fillStyle = FG;
+  ctx.fillRect(x + 2, y + 2, CELL - 4, CELL - 4);
+  // Same as block but with egg indicator during flash
+  if (flashTimer > 0 && Math.floor(flashTimer / 200) % 2 === 0) {
+    ctx.fillStyle = BG;
+    ctx.beginPath();
+    ctx.arc(x + CELL/2, y + CELL/2, 6, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Same cross-hatch as regular block
+    ctx.strokeStyle = BG;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + 6, y + 2); ctx.lineTo(x + 6, y + CELL - 2);
+    ctx.moveTo(x + CELL - 6, y + 2); ctx.lineTo(x + CELL - 6, y + CELL - 2);
+    ctx.moveTo(x + 2, y + 10); ctx.lineTo(x + CELL - 2, y + 10);
+    ctx.moveTo(x + 2, y + CELL - 10); ctx.lineTo(x + CELL - 2, y + CELL - 10);
+    ctx.stroke();
+  }
+}
+
+function drawDiamond(gx, gy) {
+  let x = sx(gx) + CELL/2, y = sy(gy) + CELL/2;
+  ctx.fillStyle = DIAMOND_COLOR;
+  ctx.beginPath();
+  ctx.moveTo(x, y - 13);
+  ctx.lineTo(x + 13, y);
+  ctx.lineTo(x, y + 13);
+  ctx.lineTo(x - 13, y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = BG;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  // Inner diamond
+  ctx.beginPath();
+  ctx.moveTo(x, y - 6);
+  ctx.lineTo(x + 6, y);
+  ctx.lineTo(x, y + 6);
+  ctx.lineTo(x - 6, y);
+  ctx.closePath();
+  ctx.strokeStyle = BG;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+
+function drawPengo() {
+  if (!pengo.alive) return;
+  let x = sx(pengo.x), y = sy(pengo.y);
+  let cx = x + CELL/2, cy = y + CELL/2;
+
+  // Body (rounded square)
+  ctx.fillStyle = FG;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 12, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eyes
+  ctx.fillStyle = BG;
+  let d = DIR[pengo.dir];
+  ctx.beginPath();
+  ctx.arc(cx + d.dx * 4 - d.dy * 3, cy + d.dy * 4 - d.dx * 3, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx + d.dx * 4 + d.dy * 3, cy + d.dy * 4 + d.dx * 3, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Beak
+  ctx.fillStyle = FG;
+  ctx.strokeStyle = BG;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx + d.dx * 12, cy + d.dy * 12);
+  ctx.lineTo(cx + d.dx * 8 - d.dy * 3, cy + d.dy * 8 - d.dx * 3);
+  ctx.lineTo(cx + d.dx * 8 + d.dy * 3, cy + d.dy * 8 + d.dx * 3);
+  ctx.closePath();
+  ctx.stroke();
+
+  // Feet
+  let fx1 = cx - d.dy * 6 - d.dx * 2;
+  let fy1 = cy - d.dx * 6 - d.dy * 2;
+  let fx2 = cx + d.dy * 6 - d.dx * 2;
+  let fy2 = cy + d.dx * 6 - d.dy * 2;
+  ctx.strokeStyle = BG;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(fx1 - d.dx * 5, fy1 - d.dy * 5);
+  ctx.lineTo(fx1 - d.dx * 9, fy1 - d.dy * 9);
+  ctx.moveTo(fx2 - d.dx * 5, fy2 - d.dy * 5);
+  ctx.lineTo(fx2 - d.dx * 9, fy2 - d.dy * 9);
+  ctx.stroke();
+}
+
+function drawSnobee(s) {
+  if (!s.alive) return;
+  let x = sx(s.x) + CELL/2, y = sy(s.y) + CELL/2;
+
+  // Stunned: blink
+  if (s.stunned > 0 && Math.floor(s.stunned / 150) % 2 === 0) return;
+
+  // Body (jagged snowflake-ish)
+  ctx.fillStyle = FG;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    let angle = (i / 8) * Math.PI * 2;
+    let r = i % 2 === 0 ? 12 : 8;
+    ctx.lineTo(x + Math.cos(angle) * r, y + Math.sin(angle) * r);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // Eyes (angry)
+  ctx.fillStyle = BG;
+  ctx.fillRect(x - 5, y - 3, 4, 3);
+  ctx.fillRect(x + 1, y - 3, 4, 3);
+
+  // Mouth
+  ctx.fillRect(x - 3, y + 3, 6, 2);
+}
+
+function drawWalls() {
+  let shakeX = 0, shakeY = 0;
+  if (wallShake.active) {
+    let mag = 3;
+    if (wallShake.side === "left" || wallShake.side === "right") shakeX = Math.sin(wallShake.timer * 0.05) * mag;
+    else shakeY = Math.sin(wallShake.timer * 0.05) * mag;
+  }
+
+  ctx.fillStyle = WALL_COLOR;
+  // Top wall
+  for (let x = 0; x < COLS + 2; x++) {
+    let ox = wallShake.active && wallShake.side === "up" ? shakeX : 0;
+    let oy = wallShake.active && wallShake.side === "up" ? shakeY : 0;
+    ctx.fillRect(x * CELL + ox, UI_H + oy, CELL, CELL);
+    ctx.strokeStyle = BG; ctx.lineWidth = 1;
+    ctx.strokeRect(x * CELL + ox, UI_H + oy, CELL, CELL);
+  }
+  // Bottom wall
+  for (let x = 0; x < COLS + 2; x++) {
+    let ox = wallShake.active && wallShake.side === "down" ? shakeX : 0;
+    let oy = wallShake.active && wallShake.side === "down" ? shakeY : 0;
+    ctx.fillRect(x * CELL + ox, (ROWS + 1) * CELL + UI_H + oy, CELL, CELL);
+    ctx.strokeStyle = BG; ctx.lineWidth = 1;
+    ctx.strokeRect(x * CELL + ox, (ROWS + 1) * CELL + UI_H + oy, CELL, CELL);
+  }
+  // Left wall
+  for (let y = 1; y <= ROWS; y++) {
+    let ox = wallShake.active && wallShake.side === "left" ? shakeX : 0;
+    let oy = wallShake.active && wallShake.side === "left" ? shakeY : 0;
+    ctx.fillRect(ox, y * CELL + UI_H + oy, CELL, CELL);
+    ctx.strokeStyle = BG; ctx.lineWidth = 1;
+    ctx.strokeRect(ox, y * CELL + UI_H + oy, CELL, CELL);
+  }
+  // Right wall
+  for (let y = 1; y <= ROWS; y++) {
+    let ox = wallShake.active && wallShake.side === "right" ? shakeX : 0;
+    let oy = wallShake.active && wallShake.side === "right" ? shakeY : 0;
+    ctx.fillRect((COLS + 1) * CELL + ox, y * CELL + UI_H + oy, CELL, CELL);
+    ctx.strokeStyle = BG; ctx.lineWidth = 1;
+    ctx.strokeRect((COLS + 1) * CELL + ox, y * CELL + UI_H + oy, CELL, CELL);
+  }
+}
+
+function drawUI() {
+  ctx.fillStyle = "#222";
+  ctx.fillRect(0, 0, W, UI_H);
+  ctx.fillStyle = BG;
+  ctx.font = "bold 16px monospace";
+  ctx.textBaseline = "middle";
+  ctx.fillText("SCORE:" + String(score).padStart(6, "0"), 10, UI_H / 2);
+  ctx.fillText("RD:" + round, W / 2 - 30, UI_H / 2);
+  let livesStr = "LIVES:" + lives;
+  ctx.fillText(livesStr, W / 2 + 40, UI_H / 2);
+  let timeStr = "TIME:" + String(Math.max(0, Math.ceil(timer))).padStart(2, "0");
+  ctx.fillText(timeStr, W - 110, UI_H / 2);
+}
+
+function drawTitleScreen() {
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = FG;
+  ctx.font = "bold 48px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("PENGO", W/2, H/2 - 120);
+
+  ctx.font = "16px monospace";
+  ctx.fillText("1-BIT EDITION", W/2, H/2 - 80);
+
+  ctx.font = "bold 14px monospace";
+  let lines = [
+    "",
+    "ARROW KEYS : Move",
+    "SPACE/ENTER : Push or Crush block",
+    "             Shake wall (at edge)",
+    "",
+    "Push ice blocks to crush Sno-Bees!",
+    "Align 3 diamond blocks for a bonus!",
+    "Clear all enemies to win the round.",
+    "",
+    "PRESS SPACE TO START"
+  ];
+  lines.forEach((line, i) => {
+    ctx.fillText(line, W/2, H/2 - 20 + i * 22);
+  });
+  ctx.textAlign = "left";
+}
+
+function drawGameOver() {
+  ctx.fillStyle = "rgba(26,26,26,0.7)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = BG;
+  ctx.font = "bold 36px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("GAME OVER", W/2, H/2 - 30);
+  ctx.font = "18px monospace";
+  ctx.fillText("SCORE: " + score, W/2, H/2 + 10);
+  ctx.fillText("PRESS SPACE TO CONTINUE", W/2, H/2 + 50);
+  ctx.textAlign = "left";
+}
+
+function drawRoundWin() {
+  ctx.fillStyle = "rgba(26,26,26,0.5)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = BG;
+  ctx.font = "bold 30px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("ROUND " + round + " CLEAR!", W/2, H/2 - 10);
+  ctx.font = "16px monospace";
+  ctx.fillText("TIME BONUS: " + (Math.max(0, Math.floor(timer)) * 100), W/2, H/2 + 25);
+  ctx.textAlign = "left";
+}
+
+// ── Main loop ──
+function update(dt) {
+  if (state !== "playing") return;
+  if (!pengo.alive) return;
+
+  frameCount++;
+
+  // Flash timer
+  if (flashTimer > 0) flashTimer -= dt;
+
+  // Wall shake timer
+  if (wallShake.active) {
+    wallShake.timer -= dt;
+    if (wallShake.timer <= 0) wallShake.active = false;
+  }
+
+  // Stun timer
+  if (stunTimer > 0) stunTimer -= dt;
+
+  // Round timer
+  timerAcc += dt;
+  if (timerAcc >= 1000) {
+    timer -= timerAcc / 1000;
+    timerAcc = timerAcc % 1000;
+    if (timer <= 0) {
+      timer = 0;
+      // Time up: lose a life
+      killPengo();
+      if (pengo.alive) timer = ROUND_TIME;
+    }
+  }
+
+  // Movement
+  moveTimer -= dt;
+  if (moveTimer <= 0) {
+    let moved = false;
+    let dir = null;
+    if (keys["ArrowUp"]) dir = "up";
+    else if (keys["ArrowDown"]) dir = "down";
+    else if (keys["ArrowLeft"]) dir = "left";
+    else if (keys["ArrowRight"]) dir = "right";
+
+    if (dir) {
+      pengo.dir = dir;
+      let d = DIR[dir];
+      let nx = pengo.x + d.dx, ny = pengo.y + d.dy;
+      if (!isWall(nx, ny) && cell(nx, ny) === EMPTY && !snobeeAt(nx, ny)) {
+        pengo.x = nx;
+        pengo.y = ny;
+        moved = true;
+      }
+      if (moved) moveTimer = MOVE_DELAY;
+    }
+  }
+
+  // Action (push/crush/wall shake)
+  if (actionPressed) {
+    actionPressed = false;
+    let d = DIR[pengo.dir];
+    let fx = pengo.x + d.dx, fy = pengo.y + d.dy;
+
+    if (isWall(fx, fy)) {
+      // Wall shake
+      doWallShake(pengo.dir);
+    } else if (cell(fx, fy) === BLOCK || cell(fx, fy) === EGG_BLOCK || cell(fx, fy) === DIAMOND) {
+      pushBlock(fx, fy, d.dx, d.dy);
+      checkDiamondLine();
+    }
+  }
+
+  // Update snobees
+  snobees.forEach(s => updateSnobee(s, dt));
+
+  // Check snobee collision with pengo
+  snobees.forEach(s => {
+    if (s.alive && s.stunned <= 0 && s.x === pengo.x && s.y === pengo.y) {
+      killPengo();
+    }
+  });
+
+  // Check if pengo steps on stunned snobee -> kill it
+  snobees.forEach(s => {
+    if (s.alive && s.stunned > 0 && s.x === pengo.x && s.y === pengo.y) {
+      s.alive = false;
+      score += 100;
+      hatchEgg();
+    }
+  });
+
+  checkRoundEnd();
+}
+
+function draw() {
+  // Background
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+
+  if (state === "title") { drawTitleScreen(); return; }
+
+  // Playfield bg
+  ctx.fillStyle = BG;
+  ctx.fillRect(CELL, UI_H + CELL, COLS * CELL, ROWS * CELL);
+
+  // Draw grid
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      let c = grid[y][x];
+      if (c === BLOCK) drawBlock(x, y);
+      else if (c === EGG_BLOCK) drawEggBlock(x, y);
+      else if (c === DIAMOND) drawDiamond(x, y);
+    }
+  }
+
+  // Grid lines (subtle)
+  ctx.strokeStyle = "#bbb";
+  ctx.lineWidth = 0.5;
+  for (let x = 0; x <= COLS; x++) {
+    ctx.beginPath();
+    ctx.moveTo(sx(x) - CELL/2, sy(0) - CELL/2);
+    ctx.lineTo(sx(x) - CELL/2, sy(ROWS) - CELL/2);
+    ctx.stroke();
+  }
+  for (let y = 0; y <= ROWS; y++) {
+    ctx.beginPath();
+    ctx.moveTo(sx(0) - CELL/2, sy(y) - CELL/2);
+    ctx.lineTo(sx(COLS) - CELL/2, sy(y) - CELL/2);
+    ctx.stroke();
+  }
+
+  drawWalls();
+  drawPengo();
+  snobees.forEach(s => drawSnobee(s));
+  drawUI();
+
+  if (state === "gameover") drawGameOver();
+  if (state === "roundwin") drawRoundWin();
+}
+
+function gameLoop(timestamp) {
+  let dt = timestamp - lastTime;
+  lastTime = timestamp;
+  if (dt > 100) dt = 100; // clamp
+
+  update(dt);
+  draw();
+  requestAnimationFrame(gameLoop);
+}
+
+lastTime = performance.now();
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>
